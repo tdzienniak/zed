@@ -36,6 +36,12 @@ impl FeatureFlag for DiffReviewFeatureFlag {
     fn enabled_for_staff() -> bool {
         false
     }
+
+    // Fork: this build exists to use diff review comments, which upstream
+    // keeps behind a server-side flag that a user cannot turn on.
+    fn enabled_for_all() -> bool {
+        true
+    }
 }
 register_feature_flag!(DiffReviewFeatureFlag);
 

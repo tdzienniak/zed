@@ -67,7 +67,10 @@ use chrono::{DateTime, Utc};
 use client::UserStore;
 use cloud_api_types::Plan;
 use collections::HashMap;
-use editor::{Editor, MultiBuffer};
+use editor::{
+    Editor, MultiBuffer,
+    actions::{SendAllReviewsToAgent, SendReviewToAgent},
+};
 use extension_host::ExtensionStore;
 use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
@@ -816,6 +819,26 @@ pub fn init(cx: &mut App) {
                         });
                     },
                 )
+                .register_action(
+                    |workspace: &mut Workspace, _: &SendReviewToAgent, window, cx| {
+                        send_review_to_terminal_thread(
+                            workspace,
+                            ReviewScope::ActiveEditor,
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .register_action(
+                    |workspace: &mut Workspace, _: &SendAllReviewsToAgent, window, cx| {
+                        send_review_to_terminal_thread(
+                            workspace,
+                            ReviewScope::AllEditors,
+                            window,
+                            cx,
+                        );
+                    },
+                )
                 .register_action(|workspace, _: &menu::Cancel, _window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         let dismissed =
@@ -829,6 +852,214 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+/// Which editors' review comments a send collects.
+#[derive(Clone, Copy)]
+enum ReviewScope {
+    /// The active item's editor: a diff view or one file tab.
+    ActiveEditor,
+    /// The active item's editor and every open file editor in all panes.
+    /// Comments live in the editor of their tab, so file comments are spread
+    /// over many editors.
+    AllEditors,
+}
+
+/// Title for a send that collects from more than the active editor.
+const ALL_EDITORS_REVIEW_TITLE: &str = "Open files";
+
+/// Fork: pastes review comments into the active terminal thread, where the
+/// `claude` CLI runs. Upstream Zed has no handler for `SendReviewToAgent`.
+///
+/// The paste is a bracketed paste, like `AddSelectionToThread`: it fills the
+/// prompt without pressing Enter, so the reviewer can add a summary before
+/// sending. Comments are cleared only after the paste, so a review is not lost
+/// when no terminal thread is open.
+fn send_review_to_terminal_thread(
+    workspace: &mut Workspace,
+    scope: ReviewScope,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let active_item = workspace.active_item(cx);
+    let mut review_editors: Vec<Entity<Editor>> = active_item
+        .as_ref()
+        .and_then(|item| item.act_as::<Editor>(cx))
+        .into_iter()
+        .collect();
+    if let ReviewScope::AllEditors = scope {
+        for editor in workspace.items_of_type::<Editor>(cx) {
+            if !review_editors.contains(&editor) {
+                review_editors.push(editor);
+            }
+        }
+    }
+    review_editors.retain(|editor| editor.read(cx).has_review_comments());
+
+    let comments: Vec<editor::ReviewComment> = review_editors
+        .iter()
+        .flat_map(|editor| editor.read(cx).review_comments(cx))
+        .collect();
+    if comments.is_empty() {
+        return;
+    }
+    let review_title: SharedString = match (scope, &active_item) {
+        (ReviewScope::ActiveEditor, Some(item)) => item.tab_content_text(0, cx),
+        _ => ALL_EDITORS_REVIEW_TITLE.into(),
+    };
+
+    let Some(agent_panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    let terminal = {
+        let panel = agent_panel.read(cx);
+        panel
+            .active_terminal_id()
+            .and_then(|terminal_id| panel.terminals.get(&terminal_id))
+            .map(|terminal| (terminal.view.clone(), terminal.working_directory.clone()))
+    };
+    let Some((terminal_view, spawn_directory)) = terminal else {
+        workspace.show_error(
+            "Open a terminal thread in the Agent Panel before sending the review.",
+            cx,
+        );
+        return;
+    };
+
+    // Mentions are relative to the terminal's live cwd, else its spawn dir,
+    // the same as `AddSelectionToThread`.
+    let working_directory = terminal_view
+        .read(cx)
+        .terminal()
+        .read(cx)
+        .working_directory()
+        .or(spawn_directory);
+    let project = agent_panel.read(cx).project.clone();
+    let text = match format_review_for_terminal(
+        &review_title,
+        &comments,
+        &project,
+        working_directory.as_deref(),
+        cx,
+    ) {
+        Ok(text) => text,
+        Err(error) => {
+            workspace.show_error(error, cx);
+            return;
+        }
+    };
+
+    terminal_view.update(cx, |view, cx| {
+        view.terminal()
+            .update(cx, |terminal, _| terminal.paste(&text));
+    });
+    for editor in review_editors {
+        editor.update(cx, |editor, cx| editor.clear_review_comments(cx));
+    }
+
+    if !agent_panel.focus_handle(cx).contains_focused(window, cx) {
+        workspace.toggle_panel_focus::<AgentPanel>(window, cx);
+    }
+    window.focus(&terminal_view.focus_handle(cx), cx);
+}
+
+/// Formats review comments as one `path:lines comment` line each, sorted by
+/// file and line. The code itself is left out: Claude reads the lines from the
+/// mention, and the paste stays short.
+fn format_review_for_terminal(
+    review_title: &str,
+    comments: &[editor::ReviewComment],
+    project: &Entity<Project>,
+    working_directory: Option<&std::path::Path>,
+    cx: &App,
+) -> anyhow::Result<String> {
+    let path_style = project.read(cx).path_style(cx);
+    let mut entries: Vec<ReviewTemplateComment> = comments
+        .iter()
+        .map(|comment| {
+            let buffer = comment.buffer.read(cx);
+            let snapshot = buffer.snapshot();
+            let point_range = comment.range.to_point(&snapshot);
+            let line_range = point_range.start.row..=point_range.end.row;
+            let path = match buffer.project_path(cx) {
+                Some(project_path) => mention_path_for_terminal(
+                    project,
+                    &project_path,
+                    working_directory,
+                    path_style,
+                    cx,
+                ),
+                None => "(unsaved buffer)".to_string(),
+            };
+            ReviewTemplateComment {
+                path,
+                lines: line_range_suffix(&line_range),
+                start_line: point_range.start.row + 1,
+                end_line: point_range.end.row + 1,
+                comment: comment.comment.clone(),
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.start_line.cmp(&b.start_line)));
+
+    let context = ReviewTemplateContext {
+        title: review_title.to_string(),
+        count: entries.len(),
+        comments: entries,
+    };
+    let template = load_review_template()?;
+    let mut handlebars = handlebars::Handlebars::new();
+    // The output goes to a terminal, not to HTML.
+    handlebars.register_escape_fn(handlebars::no_escape);
+    handlebars
+        .render_template(&template, &context)
+        .with_context(|| format!("rendering the review template {REVIEW_TEMPLATE_FILE_NAME}"))
+}
+
+/// File name of the review template in Zed's prompt overrides directory
+/// (`paths::prompt_overrides_dir`, `~/.local/share/zed/prompt_overrides` on
+/// Linux), the folder Zed already reads its own prompt templates from.
+const REVIEW_TEMPLATE_FILE_NAME: &str = "review_to_terminal.hbs";
+
+/// Used when no override file exists. Variables: `title` (the diff view's tab
+/// title, such as "Changes since main"), `count`, and `comments`, each with
+/// `path`, `lines` (`:10` or `:10-12`), `start_line`, `end_line` and `comment`.
+const DEFAULT_REVIEW_TEMPLATE: &str = r#"Code review of "{{title}}" ({{count}} comments):
+
+{{#each comments}}
+- {{path}}{{lines}} {{comment}}
+{{/each}}
+"#;
+
+/// Reads the override on every send instead of watching the file, so an edit
+/// applies to the next review without a restart.
+fn load_review_template() -> anyhow::Result<String> {
+    let path = paths::prompt_overrides_dir(None).join(REVIEW_TEMPLATE_FILE_NAME);
+    match std::fs::read_to_string(&path) {
+        Ok(template) => Ok(template),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DEFAULT_REVIEW_TEMPLATE.to_string())
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("reading the review template {}", path.display()))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReviewTemplateContext {
+    title: String,
+    count: usize,
+    comments: Vec<ReviewTemplateComment>,
+}
+
+#[derive(Serialize)]
+struct ReviewTemplateComment {
+    path: String,
+    lines: String,
+    start_line: u32,
+    end_line: u32,
+    comment: String,
 }
 
 fn format_selection_for_terminal(

@@ -179,6 +179,17 @@ pub(super) struct StoredReviewComment {
     pub(super) is_editing: bool,
 }
 
+/// A stored review comment resolved to the buffer it was written on, so code
+/// outside the editor (the agent panel) can turn it into a `path:lines` mention.
+pub struct ReviewComment {
+    pub buffer: Entity<Buffer>,
+    pub range: Range<text::Anchor>,
+    pub comment: String,
+}
+
+/// Height in lines of an overlay's input row (avatar, input and buttons).
+const DIFF_REVIEW_INPUT_ROW_HEIGHT: u32 = 2;
+
 /// Represents an active diff review overlay that appears when clicking the "Add Review" button.
 pub(super) struct DiffReviewOverlay {
     pub(super) anchor_range: Range<Anchor>,
@@ -190,6 +201,9 @@ pub(super) struct DiffReviewOverlay {
     pub(super) hunk_key: DiffHunkKey,
     /// Whether the comments section is expanded.
     pub(super) comments_expanded: bool,
+    /// Whether the input row is shown. Closing the input of an overlay that
+    /// has comments hides only the input, so the saved comments stay visible.
+    pub(super) input_visible: bool,
     /// Editors for comments currently being edited inline.
     /// Key: comment ID, Value: Editor entity for inline editing.
     pub(super) inline_edit_editors: HashMap<usize, Entity<Editor>>,
@@ -593,11 +607,16 @@ impl Editor {
         };
 
         // Check if we already have an overlay for this hunk
-        if let Some(existing_overlay) = self.diff_review_overlays.iter().find(|overlay| {
+        if let Some(existing_overlay) = self.diff_review_overlays.iter_mut().find(|overlay| {
             Self::hunk_keys_match(&overlay.hunk_key, &new_hunk_key, &buffer_snapshot)
         }) {
-            // Just focus the existing overlay's prompt editor
+            // Show the input again if it was closed, then focus it.
             let focus_handle = existing_overlay.prompt_editor.focus_handle(cx);
+            if !existing_overlay.input_visible {
+                existing_overlay.input_visible = true;
+                let hunk_key = existing_overlay.hunk_key.clone();
+                self.refresh_diff_review_overlay_height(&hunk_key, window, cx);
+            }
             window.focus(&focus_handle, cx);
             return;
         }
@@ -678,6 +697,7 @@ impl Editor {
             prompt_editor: prompt_editor.clone(),
             hunk_key,
             comments_expanded: true,
+            input_visible: true,
             inline_edit_editors: HashMap::default(),
             inline_edit_subscriptions: HashMap::default(),
             user_avatar_uri,
@@ -702,6 +722,35 @@ impl Editor {
         let Some(overlay_index) = overlay_index else {
             return;
         };
+        self.submit_diff_review_overlay(overlay_index, window, cx);
+    }
+
+    /// Submits the overlay that owns `prompt_editor`, whether or not it has
+    /// focus. The overlay's "Add comment" button needs this: clicking it moves
+    /// focus out of the prompt editor before the click handler runs, so the
+    /// focus-based lookup in `submit_diff_review_comment` finds no overlay.
+    fn submit_diff_review_comment_for(
+        &mut self,
+        prompt_editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay_index) = self
+            .diff_review_overlays
+            .iter()
+            .position(|overlay| &overlay.prompt_editor == prompt_editor)
+        else {
+            return;
+        };
+        self.submit_diff_review_overlay(overlay_index, window, cx);
+    }
+
+    fn submit_diff_review_overlay(
+        &mut self,
+        overlay_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let overlay = &self.diff_review_overlays[overlay_index];
 
         let comment_text = overlay.prompt_editor.read(cx).text(cx).trim().to_string();
@@ -2068,7 +2117,7 @@ impl Editor {
         snapshot: &MultiBufferSnapshot,
     ) -> u32 {
         let comment_count = self.hunk_comment_count(hunk_key, snapshot);
-        let base_height: u32 = 2; // Input row with avatar and buttons
+        let base_height: u32 = DIFF_REVIEW_INPUT_ROW_HEIGHT;
 
         if comment_count == 0 {
             base_height
@@ -2396,6 +2445,89 @@ impl Editor {
 
     /// Dismisses overlays that have no comments stored for their hunks.
     /// Keeps overlays that have at least one comment.
+    /// Closes the input of the overlay that owns `prompt_editor` (its "Close"
+    /// button). An overlay without comments is removed. An overlay with
+    /// comments stays, with only the input hidden, so the saved comments stay
+    /// visible until the review is sent.
+    fn close_diff_review_input(
+        &mut self,
+        prompt_editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .diff_review_overlays
+            .iter()
+            .position(|overlay| &overlay.prompt_editor == prompt_editor)
+        else {
+            return;
+        };
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let hunk_key = self.diff_review_overlays[index].hunk_key.clone();
+        if self.hunk_comment_count(&hunk_key, &snapshot) == 0 {
+            let overlay = self.diff_review_overlays.remove(index);
+            self.remove_blocks(HashSet::from_iter([overlay.block_id]), None, cx);
+        } else {
+            self.diff_review_overlays[index].input_visible = false;
+            prompt_editor.update(cx, |prompt_editor, cx| prompt_editor.clear(window, cx));
+            self.refresh_diff_review_overlay_height(&hunk_key, window, cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Closes every overlay's input, the same way as `close_diff_review_input`.
+    /// Returns whether anything changed, so Escape is only consumed when it
+    /// closed something.
+    pub(super) fn close_all_diff_review_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let overlay_count = self.diff_review_overlays.len();
+        self.dismiss_overlays_without_comments(cx);
+        let mut changed = self.diff_review_overlays.len() != overlay_count;
+
+        let hidden: Vec<(DiffHunkKey, Entity<Editor>)> = self
+            .diff_review_overlays
+            .iter_mut()
+            .filter(|overlay| overlay.input_visible)
+            .map(|overlay| {
+                overlay.input_visible = false;
+                (overlay.hunk_key.clone(), overlay.prompt_editor.clone())
+            })
+            .collect();
+        changed |= !hidden.is_empty();
+        for (hunk_key, prompt_editor) in hidden {
+            prompt_editor.update(cx, |prompt_editor, cx| prompt_editor.clear(window, cx));
+            self.refresh_diff_review_overlay_height(&hunk_key, window, cx);
+        }
+        changed
+    }
+
+    /// Toggles the comments section of the overlay for `hunk_key` (its header).
+    /// The `ToggleReviewCommentsExpanded` action cannot be used for a click:
+    /// the click moves focus out of the overlay, and the action then toggles
+    /// the first overlay instead of the clicked one.
+    fn toggle_review_comments_expanded_for(
+        &mut self,
+        hunk_key: &DiffHunkKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let Some(overlay) = self
+            .diff_review_overlays
+            .iter_mut()
+            .find(|overlay| Self::hunk_keys_match(&overlay.hunk_key, hunk_key, &snapshot))
+        else {
+            return;
+        };
+        overlay.comments_expanded = !overlay.comments_expanded;
+        self.refresh_diff_review_overlay_height(hunk_key, window, cx);
+        cx.notify();
+    }
+
     fn dismiss_overlays_without_comments(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot(cx);
 
@@ -2433,7 +2565,7 @@ impl Editor {
     ) {
         // Extract all needed data from overlay first to avoid borrow conflicts
         let snapshot = self.buffer.read(cx).snapshot(cx);
-        let (comments_expanded, block_id, prompt_editor) = {
+        let (comments_expanded, input_visible, block_id, prompt_editor) = {
             let Some(overlay) = self
                 .diff_review_overlays
                 .iter()
@@ -2444,13 +2576,17 @@ impl Editor {
 
             (
                 overlay.comments_expanded,
+                overlay.input_visible,
                 overlay.block_id,
                 overlay.prompt_editor.clone(),
             )
         };
 
         // Calculate new height
-        let new_height = self.calculate_overlay_height(hunk_key, comments_expanded, &snapshot);
+        let mut new_height = self.calculate_overlay_height(hunk_key, comments_expanded, &snapshot);
+        if !input_visible {
+            new_height = new_height.saturating_sub(DIFF_REVIEW_INPUT_ROW_HEIGHT);
+        }
 
         // Update the block height using resize_blocks (avoids flicker)
         let mut heights = HashMap::default();
@@ -2513,6 +2649,17 @@ impl Editor {
         let theme = cx.theme();
         let colors = theme.colors();
 
+        let input_visible = editor_handle
+            .upgrade()
+            .map(|editor| {
+                editor
+                    .read(cx)
+                    .diff_review_overlays
+                    .iter()
+                    .find(|overlay| &overlay.prompt_editor == prompt_editor)
+                    .is_none_or(|overlay| overlay.input_visible)
+            })
+            .unwrap_or(true);
         let (comments, comments_expanded, inline_editors, user_avatar_uri, line_ranges) =
             editor_handle
                 .upgrade()
@@ -2582,75 +2729,109 @@ impl Editor {
                     el
                 }
             })
-            // Top row: editable input with user's avatar
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(colors.surface_background)
-                    .child(
-                        div()
-                            .size(avatar_size)
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .overflow_hidden()
-                            .child(if let Some(ref avatar_uri) = user_avatar_uri {
-                                Avatar::new(avatar_uri.clone())
-                                    .size(avatar_size)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(IconName::Person)
-                                    .size(IconSize::Small)
-                                    .color(ui::Color::Muted)
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .border_1()
-                            .border_color(colors.border)
-                            .rounded_md()
-                            .bg(colors.editor_background)
-                            .px_2()
-                            .py_1()
-                            .child(prompt_editor.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                IconButton::new("diff-review-close", IconName::Close)
+            // Top row: editable input with user's avatar (hidden once closed)
+            .when(input_visible, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(colors.surface_background)
+                        .child(
+                            div()
+                                .size(avatar_size)
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(if let Some(ref avatar_uri) = user_avatar_uri {
+                                    Avatar::new(avatar_uri.clone())
+                                        .size(avatar_size)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(IconName::Person)
+                                        .size(IconSize::Small)
+                                        .color(ui::Color::Muted)
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .border_1()
+                                .border_color(colors.border)
+                                .rounded_md()
+                                .bg(colors.editor_background)
+                                .px_2()
+                                .py_1()
+                                .child(prompt_editor.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    // Fork: IDs are unique per overlay. With one shared ID,
+                                    // all overlays shared hover and click state, so a click
+                                    // could run another overlay's handler.
+                                    IconButton::new(
+                                        ("diff-review-close", prompt_editor.entity_id()),
+                                        IconName::Close,
+                                    )
                                     .icon_color(ui::Color::Muted)
                                     .icon_size(action_icon_size)
                                     .tooltip(Tooltip::text("Close"))
-                                    .on_click(|_, window, cx| {
-                                        window
-                                            .dispatch_action(Box::new(crate::actions::Cancel), cx);
+                                    .on_click({
+                                        let prompt_editor = prompt_editor.clone();
+                                        let editor_handle = editor_handle.clone();
+                                        move |_, window, cx| {
+                                            editor_handle
+                                                .update(cx, |editor, cx| {
+                                                    editor.close_diff_review_input(
+                                                        &prompt_editor,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                        }
                                     }),
-                            )
-                            .child(
-                                IconButton::new("diff-review-add", IconName::Return)
+                                )
+                                .child(
+                                    IconButton::new(
+                                        ("diff-review-add", prompt_editor.entity_id()),
+                                        IconName::Return,
+                                    )
                                     .icon_color(ui::Color::Muted)
                                     .icon_size(action_icon_size)
                                     .tooltip(Tooltip::text("Add comment"))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(crate::actions::SubmitDiffReviewComment),
-                                            cx,
-                                        );
+                                    .on_click({
+                                        let prompt_editor = prompt_editor.clone();
+                                        let editor_handle = editor_handle.clone();
+                                        move |_, window, cx| {
+                                            editor_handle
+                                                .update(cx, |editor, cx| {
+                                                    editor.submit_diff_review_comment_for(
+                                                        &prompt_editor,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                        }
                                     }),
-                            ),
-                    ),
-            )
+                                ),
+                        ),
+                )
+            })
             // Expandable comments section (only shown when there are comments)
             .when(comment_count > 0, |el| {
                 el.child(Self::render_comments_section(
+                    prompt_editor.entity_id(),
+                    hunk_key,
+                    editor_handle,
                     comments,
                     comments_expanded,
                     inline_editors,
@@ -2664,6 +2845,9 @@ impl Editor {
     }
 
     fn render_comments_section(
+        overlay_id: EntityId,
+        hunk_key: &DiffHunkKey,
+        editor_handle: &WeakEntity<Editor>,
         comments: Vec<StoredReviewComment>,
         expanded: bool,
         inline_editors: HashMap<usize, Entity<Editor>>,
@@ -2680,7 +2864,7 @@ impl Editor {
             // Header with expand/collapse toggle
             .child(
                 h_flex()
-                    .id("review-comments-header")
+                    .id(("review-comments-header", overlay_id))
                     .w_full()
                     .items_center()
                     .gap_1()
@@ -2689,11 +2873,17 @@ impl Editor {
                     .cursor_pointer()
                     .rounded_md()
                     .hover(|style| style.bg(colors.ghost_element_hover))
-                    .on_click(|_, window: &mut Window, cx| {
-                        window.dispatch_action(
-                            Box::new(crate::actions::ToggleReviewCommentsExpanded),
-                            cx,
-                        );
+                    .on_click({
+                        let hunk_key = hunk_key.clone();
+                        let editor_handle = editor_handle.clone();
+                        move |_, window: &mut Window, cx| {
+                            editor_handle
+                                .update(cx, |editor, cx| {
+                                    editor
+                                        .toggle_review_comments_expanded_for(&hunk_key, window, cx);
+                                })
+                                .ok();
+                        }
                     })
                     .child(
                         Icon::new(if expanded {
@@ -2719,6 +2909,7 @@ impl Editor {
                 el.children(comments.into_iter().map(|comment| {
                     let inline_editor = inline_editors.get(&comment.id).cloned();
                     Self::render_comment_row(
+                        editor_handle,
                         comment,
                         inline_editor,
                         user_avatar_uri.clone(),
@@ -2731,6 +2922,7 @@ impl Editor {
     }
 
     fn render_comment_row(
+        editor_handle: &WeakEntity<Editor>,
         comment: StoredReviewComment,
         inline_editor: Option<Entity<Editor>>,
         user_avatar_uri: Option<SharedUri>,
@@ -2799,13 +2991,15 @@ impl Editor {
                         .icon_color(ui::Color::Muted)
                         .icon_size(action_icon_size)
                         .tooltip(Tooltip::text("Cancel"))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(crate::actions::CancelEditReviewComment {
-                                    id: comment_id,
-                                }),
-                                cx,
-                            );
+                        .on_click({
+                            let editor_handle = editor_handle.clone();
+                            move |_, window, cx| {
+                                editor_handle
+                                    .update(cx, |editor, cx| {
+                                        editor.cancel_edit_review_comment(comment_id, window, cx);
+                                    })
+                                    .ok();
+                            }
                         }),
                     )
                     .child(
@@ -2816,19 +3010,72 @@ impl Editor {
                         .icon_color(ui::Color::Muted)
                         .icon_size(action_icon_size)
                         .tooltip(Tooltip::text("Confirm"))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(crate::actions::ConfirmEditReviewComment {
-                                    id: comment_id,
-                                }),
-                                cx,
-                            );
+                        .on_click({
+                            let editor_handle = editor_handle.clone();
+                            move |_, window, cx| {
+                                editor_handle
+                                    .update(cx, |editor, cx| {
+                                        editor.confirm_edit_review_comment(comment_id, window, cx);
+                                    })
+                                    .ok();
+                            }
                         }),
                     )
                     .into_any_element()
             } else {
-                // Display mode: no action buttons for now (edit/delete not yet implemented)
-                gpui::Empty.into_any_element()
+                // Fork: upstream shows no buttons here, so a saved comment could
+                // not be edited or deleted. The buttons call the editor directly
+                // instead of dispatching an action: a dispatched action would
+                // reach whichever editor has focus (for example another
+                // overlay's input), not this one.
+                h_flex()
+                    .gap_1()
+                    .child(
+                        IconButton::new(format!("diff-review-edit-{comment_id}"), IconName::Pencil)
+                            .icon_color(ui::Color::Muted)
+                            .icon_size(action_icon_size)
+                            .tooltip(Tooltip::text("Edit"))
+                            .on_click({
+                                let editor_handle = editor_handle.clone();
+                                move |_, window, cx| {
+                                    editor_handle
+                                        .update(cx, |editor, cx| {
+                                            editor.edit_review_comment(
+                                                &crate::actions::EditReviewComment {
+                                                    id: comment_id,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    )
+                    .child(
+                        IconButton::new(
+                            format!("diff-review-delete-{comment_id}"),
+                            IconName::Trash,
+                        )
+                        .icon_color(ui::Color::Muted)
+                        .icon_size(action_icon_size)
+                        .tooltip(Tooltip::text("Delete"))
+                        .on_click({
+                            let editor_handle = editor_handle.clone();
+                            move |_, window, cx| {
+                                editor_handle
+                                    .update(cx, |editor, cx| {
+                                        editor.delete_review_comment(
+                                            &crate::actions::DeleteReviewComment { id: comment_id },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            }
+                        }),
+                    )
+                    .into_any_element()
             })
     }
 
@@ -2912,6 +3159,48 @@ impl Editor {
         cx.emit(EditorEvent::ReviewCommentsChanged { total_count: 0 });
         cx.notify();
         comments
+    }
+}
+
+impl Editor {
+    /// Returns all stored review comments, resolved to buffer ranges, without
+    /// clearing them. The caller clears them with `clear_review_comments` only
+    /// after it has delivered them, so a failed send does not lose the review.
+    pub fn review_comments(&self, cx: &App) -> Vec<ReviewComment> {
+        let multi_buffer = self.buffer.read(cx);
+        self.stored_review_comments
+            .iter()
+            .flat_map(|(_, comments)| comments)
+            .filter_map(|comment| {
+                let (buffer, start) =
+                    multi_buffer.text_anchor_for_position(comment.range.start, cx)?;
+                // A range that ends in another excerpt's buffer keeps only its
+                // first line, so the comment is still sent.
+                let end = match multi_buffer.text_anchor_for_position(comment.range.end, cx) {
+                    Some((end_buffer, end)) if end_buffer == buffer => end,
+                    _ => start,
+                };
+                Some(ReviewComment {
+                    buffer,
+                    range: start..end,
+                    comment: comment.comment.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn has_review_comments(&self) -> bool {
+        self.stored_review_comments
+            .iter()
+            .any(|(_, comments)| !comments.is_empty())
+    }
+
+    pub fn clear_review_comments(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_all_diff_review_overlays(cx);
+        self.stored_review_comments.clear();
+        self.next_review_comment_id = 0;
+        cx.emit(EditorEvent::ReviewCommentsChanged { total_count: 0 });
+        cx.notify();
     }
 }
 

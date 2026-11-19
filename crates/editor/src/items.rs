@@ -1572,6 +1572,10 @@ impl ProjectItem for Editor {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut editor = Self::for_buffer(buffer.clone(), Some(project), window, cx);
+        // Fork: review comments on any project file, not only in diff views.
+        // Set here, where the workspace opens a file, so other editors (inputs,
+        // the agent message editor) stay without the gutter button.
+        editor.set_show_diff_review_button(true, cx);
         let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
 
         if let Some(buffer_snapshot) = editor.buffer().read(cx).snapshot(cx).as_singleton()
