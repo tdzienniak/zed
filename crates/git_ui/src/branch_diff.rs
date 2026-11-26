@@ -15,8 +15,8 @@ use editor::{
 };
 use git::{repository::DiffType, status::FileStatus};
 use gpui::{
-    Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Subscription, Task, WeakEntity,
+    Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, MouseDownEvent,
+    Render, SharedString, Subscription, Task, WeakEntity,
 };
 use language::{BufferId, Capability};
 use project::{
@@ -891,13 +891,14 @@ impl Render for BranchDiffToolbar {
                 )
             })
             .when(review_count > 0, |this| {
-                this.child(Divider::vertical()).child(
-                    render_send_review_to_agent_button(review_count, &focus_handle).on_click(
-                        cx.listener(|this, _, window, cx| {
+                this.child(Divider::vertical())
+                    .child(render_send_review_to_agent_button(
+                        review_count,
+                        &focus_handle,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
                             this.dispatch_action(&SendReviewToAgent, window, cx)
                         }),
-                    ),
-                )
+                    ))
             })
     }
 }

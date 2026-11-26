@@ -13,8 +13,8 @@ use editor::{
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use gpui::{
-    Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    Subscription, Task, WeakEntity, actions,
+    Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, Render, Subscription, Task, WeakEntity, actions,
 };
 use language::Capability;
 use multi_buffer::MultiBuffer;
@@ -931,35 +931,50 @@ impl Render for ProjectDiffToolbar {
                     })),
             )
             .when(review_count > 0, |el| {
-                el.child(Divider::vertical()).child(
-                    render_send_review_to_agent_button(review_count, &focus_handle).on_click(
-                        cx.listener(|this, _, window, cx| {
+                el.child(Divider::vertical())
+                    .child(render_send_review_to_agent_button(
+                        review_count,
+                        &focus_handle,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
                             this.dispatch_action(&SendReviewToAgent, window, cx)
                         }),
-                    ),
-                )
+                    ))
             })
     }
 }
 
+/// Fork: the button sends on mouse down, not on click. Pressing the mouse in
+/// the toolbar moves focus to the diff, which can redraw the toolbar with
+/// stage buttons of another width ("Toggle Staged" instead of "Stage" and
+/// "Unstage"). The toolbar wraps its items, so this button can move before the
+/// mouse is released, and a click (down and up on the same element) is lost.
 pub(crate) fn render_send_review_to_agent_button(
     review_count: usize,
     focus_handle: &FocusHandle,
-) -> Button {
-    Button::new(
-        "send-review",
-        format!("Send Review to Agent ({})", review_count),
-    )
-    .start_icon(
-        Icon::new(IconName::ZedAssistant)
-            .size(IconSize::Small)
-            .color(Color::Muted),
-    )
-    .tooltip(Tooltip::for_action_title_in(
-        "Send all review comments to the Agent panel",
-        &SendReviewToAgent,
-        focus_handle,
-    ))
+    on_send: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+            on_send(event, window, cx);
+        })
+        .child(
+            Button::new(
+                "send-review",
+                format!("Send Review to Agent ({})", review_count),
+            )
+            .start_icon(
+                Icon::new(IconName::ZedAssistant)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .tooltip(Tooltip::for_action_title_in(
+                "Send all review comments to the Agent panel",
+                &SendReviewToAgent,
+                focus_handle,
+            )),
+        )
 }
 
 #[cfg(test)]

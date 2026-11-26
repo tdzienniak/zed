@@ -763,15 +763,19 @@ impl Editor {
 
         self.add_review_comment(hunk_key.clone(), comment_text, anchor_range, cx);
 
-        // Clear the prompt editor but keep the overlay open
-        if let Some(overlay) = self.diff_review_overlays.get(overlay_index) {
+        // Fork: clear and hide the input once the comment is added, like a
+        // GitHub review comment; one comment per line range is the usual case.
+        // Opening the same lines from the gutter shows the input again.
+        if let Some(overlay) = self.diff_review_overlays.get_mut(overlay_index) {
+            overlay.input_visible = false;
             overlay.prompt_editor.update(cx, |editor, cx| {
                 editor.clear(window, cx);
             });
         }
 
-        // Refresh the overlay to update the block height for the new comment
+        // Refresh the overlay for the new comment and the hidden input
         self.refresh_diff_review_overlay_height(&hunk_key, window, cx);
+        window.focus(&self.focus_handle, cx);
 
         cx.notify();
     }
