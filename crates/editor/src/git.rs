@@ -1074,6 +1074,49 @@ impl Editor {
         self.show_diff_review_button
     }
 
+    /// Whether this editor offers review comments: the gutter button (with
+    /// `alt`) and the "Add Review Comment" entry of the gutter context menu.
+    pub(crate) fn diff_review_enabled(&self, cx: &App) -> bool {
+        use feature_flags::FeatureFlagAppExt as _;
+
+        self.show_diff_review_button
+            && cx.has_flag::<feature_flags::DiffReviewFeatureFlag>()
+            && !DisableAiSettings::is_ai_disabled_for_buffer(
+                self.buffer.read(cx).as_singleton().as_ref(),
+                cx,
+            )
+    }
+
+    /// Opens the review comment input from the gutter context menu. When the
+    /// clicked row is inside the newest selection, the comment covers all
+    /// selected lines, so a range can be commented without the `alt` drag.
+    /// Otherwise it covers only the clicked row.
+    pub(crate) fn add_review_comment_at_row(
+        &mut self,
+        display_row: DisplayRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.snapshot(window, cx);
+        let selection = self.selections.newest::<Point>(&snapshot.display_snapshot);
+        let start_row = selection
+            .start
+            .to_display_point(&snapshot.display_snapshot)
+            .row();
+        let end_row = selection
+            .end
+            .to_display_point(&snapshot.display_snapshot)
+            .row();
+
+        // The range end is inclusive, as in the gutter drag.
+        let range = if (start_row..=end_row).contains(&display_row) {
+            start_row..end_row
+        } else {
+            display_row..display_row
+        };
+        self.show_diff_review_overlay(range, window, cx);
+    }
+
     pub(super) fn render_diff_review_button(
         &self,
         display_row: DisplayRow,

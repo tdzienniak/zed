@@ -2,15 +2,13 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use collections::HashMap;
-use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, Modifiers,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
     ParentElement, Pixels, PressureStage, ScrollDelta, ScrollEvent, Window, anchored, deferred,
     point, px,
 };
 use multi_buffer::MultiBufferRow;
-use project::DisableAiSettings;
 use settings::Settings;
 use sum_tree::Bias;
 use text::SelectionGoal;
@@ -112,132 +110,15 @@ impl EditorElement {
             }
         }
 
-        // Handle diff review indicator when gutter is hovered in diff mode with AI enabled
-        let show_diff_review = editor.show_diff_review_button()
-            && cx.has_flag::<DiffReviewFeatureFlag>()
-            && !DisableAiSettings::is_ai_disabled_for_buffer(
-                editor.buffer.read(cx).as_singleton().as_ref(),
-                cx,
-            );
-
-        let diff_review_indicator = if gutter_hovered && show_diff_review {
-            let is_visible = editor
-                .gutter_diff_review_indicator
-                .0
-                .is_some_and(|indicator| indicator.is_active);
-
-            if !is_visible {
-                editor
-                    .gutter_diff_review_indicator
-                    .1
-                    .get_or_insert_with(|| {
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(200))
-                                .await;
-
-                            this.update(cx, |this, cx| {
-                                if let Some(indicator) =
-                                    this.gutter_diff_review_indicator.0.as_mut()
-                                {
-                                    indicator.is_active = true;
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        })
-                    });
-            }
-
-            let anchor = position_map
-                .snapshot
-                .display_point_to_anchor(valid_point, Bias::Left);
-            Some(PhantomDiffReviewIndicator {
-                start: anchor,
-                end: anchor,
-                is_active: is_visible,
-            })
-        } else {
-            editor.gutter_diff_review_indicator.1 = None;
-            None
-        };
-
-        if diff_review_indicator != editor.gutter_diff_review_indicator.0 {
-            editor.gutter_diff_review_indicator.0 = diff_review_indicator;
-            cx.notify();
-        }
-
-        // Don't show breakpoint indicator when diff review indicator is active on this row
-        let is_on_diff_review_button_row = diff_review_indicator.is_some_and(|indicator| {
-            let start_row = indicator
-                .start
-                .to_display_point(&position_map.snapshot.display_snapshot)
-                .row();
-            indicator.is_active && start_row == valid_point.row()
-        });
-
-        let gutter_hover_button = if gutter_hovered
-            && !is_on_diff_review_button_row
-            && split_side != Some(SplitSide::Left)
-        {
-            let buffer_anchor = position_map
-                .snapshot
-                .display_point_to_anchor(valid_point, Bias::Left);
-
-            // Breakpoints and bookmarks are keyed by absolute file path, so the
-            // gutter button would be a no-op for buffers without a worktree file
-            // (e.g. untitled buffers). Hide it there.
-            if position_map
-                .snapshot
-                .buffer_snapshot()
-                .anchor_to_buffer_anchor(buffer_anchor)
-                .is_some_and(|(_, buffer_snapshot)| {
-                    project::File::from_dyn(buffer_snapshot.file()).is_some()
-                })
-            {
-                let is_visible = editor
-                    .gutter_hover_button
-                    .0
-                    .is_some_and(|indicator| indicator.is_active);
-
-                if !is_visible {
-                    editor.gutter_hover_button.1.get_or_insert_with(|| {
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(200))
-                                .await;
-
-                            this.update(cx, |this, cx| {
-                                if let Some(indicator) = this.gutter_hover_button.0.as_mut() {
-                                    indicator.is_active = true;
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        })
-                    });
-                }
-
-                Some(GutterHoverButton {
-                    display_row: valid_point.row(),
-                    is_active: is_visible,
-                })
-            } else {
-                editor.gutter_hover_button.1 = None;
-                None
-            }
-        } else if editor.has_mouse_context_menu() {
-            editor.gutter_hover_button.1 = None;
-            editor.gutter_hover_button.0
-        } else {
-            editor.gutter_hover_button.1 = None;
-            None
-        };
-
-        if &gutter_hover_button != &editor.gutter_hover_button.0 {
-            editor.gutter_hover_button.0 = gutter_hover_button;
-            cx.notify();
-        }
+        Self::update_gutter_buttons(
+            editor,
+            position_map,
+            valid_point,
+            gutter_hovered,
+            modifiers,
+            split_side,
+            cx,
+        );
 
         // Don't trigger hover popover if mouse is hovering over context menu
         if text_hovered {
@@ -478,6 +359,110 @@ impl EditorElement {
                 }
             }
         });
+    }
+
+    /// Decides which gutter button shows on the hovered row: the review
+    /// comment button or the bookmark/breakpoint button.
+    ///
+    /// Fork: both buttons sit in the same gutter spot. Upstream showed the
+    /// review button on hover with its own delay, so when the mouse stood still
+    /// both buttons appeared and the bookmark button covered the review button.
+    /// Now the review button shows only while `alt` is held (like `ctrl` for
+    /// bookmarks), or while a review drag is in progress so that releasing
+    /// `alt` mid-drag does not cancel the range. Called on mouse moves and on
+    /// modifier changes, so pressing `alt` without moving the mouse also works.
+    pub(crate) fn update_gutter_buttons(
+        editor: &mut Editor,
+        position_map: &PositionMap,
+        valid_point: DisplayPoint,
+        gutter_hovered: bool,
+        modifiers: Modifiers,
+        split_side: Option<SplitSide>,
+        cx: &mut Context<Editor>,
+    ) {
+        let show_diff_review = gutter_hovered
+            && editor.diff_review_enabled(cx)
+            && (modifiers.alt || editor.diff_review_drag_state.is_some());
+
+        let diff_review_indicator = if show_diff_review {
+            let anchor = position_map
+                .snapshot
+                .display_point_to_anchor(valid_point, Bias::Left);
+            Some(PhantomDiffReviewIndicator {
+                start: anchor,
+                end: anchor,
+                is_active: true,
+            })
+        } else {
+            None
+        };
+        editor.gutter_diff_review_indicator.1 = None;
+
+        if diff_review_indicator != editor.gutter_diff_review_indicator.0 {
+            editor.gutter_diff_review_indicator.0 = diff_review_indicator;
+            cx.notify();
+        }
+
+        let gutter_hover_button =
+            if gutter_hovered && !show_diff_review && split_side != Some(SplitSide::Left) {
+                let buffer_anchor = position_map
+                    .snapshot
+                    .display_point_to_anchor(valid_point, Bias::Left);
+
+                // Breakpoints and bookmarks are keyed by absolute file path, so the
+                // gutter button would be a no-op for buffers without a worktree file
+                // (e.g. untitled buffers). Hide it there.
+                if position_map
+                    .snapshot
+                    .buffer_snapshot()
+                    .anchor_to_buffer_anchor(buffer_anchor)
+                    .is_some_and(|(_, buffer_snapshot)| {
+                        project::File::from_dyn(buffer_snapshot.file()).is_some()
+                    })
+                {
+                    let is_visible = editor
+                        .gutter_hover_button
+                        .0
+                        .is_some_and(|indicator| indicator.is_active);
+
+                    if !is_visible {
+                        editor.gutter_hover_button.1.get_or_insert_with(|| {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(200))
+                                    .await;
+
+                                this.update(cx, |this, cx| {
+                                    if let Some(indicator) = this.gutter_hover_button.0.as_mut() {
+                                        indicator.is_active = true;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                            })
+                        });
+                    }
+
+                    Some(GutterHoverButton {
+                        display_row: valid_point.row(),
+                        is_active: is_visible,
+                    })
+                } else {
+                    editor.gutter_hover_button.1 = None;
+                    None
+                }
+            } else if editor.has_mouse_context_menu() {
+                editor.gutter_hover_button.1 = None;
+                editor.gutter_hover_button.0
+            } else {
+                editor.gutter_hover_button.1 = None;
+                None
+            };
+
+        if &gutter_hover_button != &editor.gutter_hover_button.0 {
+            editor.gutter_hover_button.0 = gutter_hover_button;
+            cx.notify();
+        }
     }
 
     fn paint_scroll_wheel_listener(

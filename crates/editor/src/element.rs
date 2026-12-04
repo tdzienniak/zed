@@ -868,6 +868,7 @@ impl EditorElement {
 
     fn register_key_listeners(&self, window: &mut Window, _: &mut App, layout: &EditorLayout) {
         let position_map = layout.position_map.clone();
+        let split_side = self.split_side;
         window.on_key_event({
             let editor = self.editor.clone();
             move |event: &ModifiersChangedEvent, phase, window, cx| {
@@ -875,6 +876,24 @@ impl EditorElement {
                     return;
                 }
                 editor.update(cx, |editor, cx| {
+                    // Fork: `alt` swaps the bookmark/breakpoint gutter button
+                    // for the review comment button, also without a mouse move.
+                    let gutter_hovered = position_map.gutter_hitbox.is_hovered(window);
+                    if gutter_hovered {
+                        let valid_point = position_map
+                            .point_for_position(window.mouse_position())
+                            .nearest_valid;
+                        EditorElement::update_gutter_buttons(
+                            editor,
+                            &position_map,
+                            valid_point,
+                            gutter_hovered,
+                            event.modifiers,
+                            split_side,
+                            cx,
+                        );
+                    }
+
                     let inlay_hint_settings = inlay_hint_settings(
                         editor.selections.newest_anchor().head(),
                         &editor.buffer.read(cx).snapshot(cx),

@@ -37147,6 +37147,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBookmark,
         focus_handle,
+        review_hint: false,
         on_render: None,
     };
 
@@ -37164,6 +37165,23 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     assert!(meta.contains("-click to add a bookmark"), "got: {meta}");
     assert!(!meta.contains("-click to add a breakpoint"), "got: {meta}");
     assert!(meta.contains("right-click for more options"));
+    assert!(!meta.contains("review comment"), "got: {meta}");
+
+    // When review comments are on, `alt` swaps this button for the review
+    // button, so the tooltip advertises the alt-click.
+    let review_tooltip = GutterButtonTooltip {
+        primary: GutterButtonIntent::SetBreakpoint,
+        secondary: GutterButtonIntent::SetBookmark,
+        focus_handle: tooltip.focus_handle.clone(),
+        review_hint: true,
+        on_render: None,
+    };
+    let meta = cx.read(|cx| review_tooltip.meta_text(cx));
+    assert!(
+        meta.contains("-click to add a review comment"),
+        "got: {meta}"
+    );
+    assert!(meta.contains("-click to add a bookmark"), "got: {meta}");
 
     // When only one feature is enabled (primary == secondary), a
     // modifier-click repeats the primary action, so the tooltip must not
@@ -37172,6 +37190,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBreakpoint,
         focus_handle: tooltip.focus_handle,
+        review_hint: false,
         on_render: None,
     };
     let meta = cx.read(|cx| single_feature_tooltip.meta_text(cx));
@@ -37189,6 +37208,7 @@ fn test_gutter_button_tooltip_renders_modifier_transitions(cx: &mut TestAppConte
             primary: GutterButtonIntent::SetBreakpoint,
             secondary: GutterButtonIntent::SetBookmark,
             focus_handle: cx.focus_handle(),
+            review_hint: false,
             on_render: Some(renders),
         }
     });

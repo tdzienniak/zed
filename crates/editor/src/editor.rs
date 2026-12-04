@@ -1754,6 +1754,9 @@ struct GutterButtonTooltip {
     primary: GutterButtonIntent,
     secondary: GutterButtonIntent,
     focus_handle: FocusHandle,
+    /// Fork: the review comment button replaces this button while `alt` is
+    /// held, so the tooltip says so.
+    review_hint: bool,
     #[cfg(test)]
     on_render: Option<Rc<RefCell<Vec<(String, String)>>>>,
 }
@@ -1770,21 +1773,31 @@ impl GutterButtonTooltip {
     fn meta_text(&self, cx: &App) -> String {
         const RIGHT_CLICK_HINT: &str = "right-click for more options";
 
-        if self.primary == self.secondary {
-            return RIGHT_CLICK_HINT.to_string();
+        let os = cx.platform_info().os;
+        let mut lines = Vec::new();
+        if self.primary != self.secondary {
+            let modifier_as_text = gpui::Keystroke {
+                modifiers: Modifiers::secondary_key(cx),
+                ..Default::default()
+            };
+            let secondary = match self.secondary {
+                GutterButtonIntent::SetBookmark => "bookmark",
+                GutterButtonIntent::SetBreakpoint => "breakpoint",
+            };
+            lines.push(format!(
+                "{}-click to add a {secondary}",
+                modifier_as_text.display(os)
+            ));
         }
-        let modifier_as_text = gpui::Keystroke {
-            modifiers: Modifiers::secondary_key(cx),
-            ..Default::default()
-        };
-        let secondary = match self.secondary {
-            GutterButtonIntent::SetBookmark => "bookmark",
-            GutterButtonIntent::SetBreakpoint => "breakpoint",
-        };
-        format!(
-            "{}-click to add a {secondary}\n{RIGHT_CLICK_HINT}",
-            modifier_as_text.display(cx.platform_info().os)
-        )
+        if self.review_hint {
+            let alt = gpui::Keystroke {
+                modifiers: Modifiers::alt(),
+                ..Default::default()
+            };
+            lines.push(format!("{}-click to add a review comment", alt.display(os)));
+        }
+        lines.push(RIGHT_CLICK_HINT.to_string());
+        lines.join("\n")
     }
 }
 
@@ -4521,6 +4534,7 @@ impl Editor {
             });
 
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
+        let can_add_review_comment = self.diff_review_enabled(cx);
 
         let toggle_state_entry: Option<(&str, Box<dyn Action>)> =
             breakpoint.as_ref().map(|bp| match bp.1.state {
@@ -4674,6 +4688,19 @@ impl Editor {
                     }
                 })
                 .separator()
+                // Fork: a way to add a review comment that does not depend on
+                // hovering the gutter button.
+                .when(can_add_review_comment, |this| {
+                    let weak_editor = weak_editor.clone();
+                    this.entry("Add Review Comment", None, move |window, cx| {
+                        weak_editor
+                            .update(cx, |this, cx| {
+                                this.add_review_comment_at_row(display_row, window, cx);
+                            })
+                            .log_err();
+                    })
+                    .separator()
+                })
                 .entry(git_blame_msg, Some(Blame.boxed_clone()), {
                     let weak_editor = weak_editor.clone();
                     move |window, cx| {
@@ -4831,6 +4858,7 @@ impl Editor {
 
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
+        let review_hint = self.diff_review_enabled(cx);
         IconButton::new(("add_breakpoint_button", row.0 as usize), intent.icon())
             .icon_size(IconSize::XSmall)
             .size(ui::ButtonSize::None)
@@ -4865,6 +4893,7 @@ impl Editor {
                         primary,
                         secondary,
                         focus_handle: focus_handle.clone(),
+                        review_hint,
                         #[cfg(test)]
                         on_render: None,
                     })
